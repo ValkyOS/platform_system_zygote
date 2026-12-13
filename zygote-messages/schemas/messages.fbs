@@ -21,6 +21,7 @@ table IdentityQueryResponse {
 }
 
 table SpawnAndroidNative {
+    preloading_cmd: [ubyte];
     package: string (required);
     start_seq: int64;
     target_sdk_version: int32;
@@ -58,7 +59,10 @@ union SpawnPayload {
     SpawnMock,
 }
 
+root_type SpawnSubspeciesAndroidNative;
+
 table SpawnCommon {
+    no_new_privs: bool;
     uid: int32;
     gid: int32;
 

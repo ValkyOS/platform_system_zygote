@@ -37,6 +37,7 @@ fn test_capability_flags_marshaling() {
 #[test]
 fn test_message_get_spawn_data() {
     let common = SpawnParamsCommon {
+        no_new_privs: None,
         uid: Some(1000),
         gid: Some(1000),
         process_name: Some("test".to_string()),
@@ -143,6 +144,7 @@ fn test_message_roundtrip_identity_query_response() {
 #[test]
 fn test_message_roundtrip_spawn() {
     let common = SpawnParamsCommon {
+        no_new_privs: None,
         uid: Some(1234),
         gid: Some(5678),
         process_name: Some("spawn_test".to_string()),
@@ -237,6 +239,7 @@ fn test_message_roundtrip_stat_response() {
 #[test]
 fn test_message_roundtrip_spawn_subspecies() {
     let common = SpawnParamsCommon {
+        no_new_privs: None,
         uid: Some(999),
         gid: Some(888),
         process_name: Some("subspecies_test".to_string()),
@@ -284,6 +287,7 @@ fn test_rlimits_roundtrip() {
     rlimits.push(RLimitData { resource: libc::RLIMIT_NOFILE as _, soft: 1024, hard: 2048 });
 
     let common = SpawnParamsCommon {
+        no_new_privs: None,
         uid: None,
         gid: None,
         process_name: None,
@@ -316,6 +320,7 @@ fn test_rlimits_roundtrip() {
 #[test]
 fn test_spawn_params_common_or() {
     let params1 = SpawnParamsCommon {
+        no_new_privs: None,
         uid: Some(1000),
         gid: None,
         process_name: Some("process1".to_string()),
@@ -331,6 +336,7 @@ fn test_spawn_params_common_or() {
     };
 
     let params2 = SpawnParamsCommon {
+        no_new_privs: None,
         uid: None,
         gid: Some(2000),
         process_name: Some("process2".to_string()),
@@ -368,6 +374,7 @@ fn test_spawn_params_common_or_rlimits() {
     rlimits2.push(RLimitData { resource: libc::RLIMIT_CPU as _, soft: 60, hard: 120 });
 
     let p1 = SpawnParamsCommon {
+        no_new_privs: None,
         uid: None,
         gid: None,
         process_name: None,
@@ -383,6 +390,7 @@ fn test_spawn_params_common_or_rlimits() {
     };
 
     let p2 = SpawnParamsCommon {
+        no_new_privs: None,
         uid: None,
         gid: None,
         process_name: None,
@@ -406,6 +414,7 @@ fn test_spawn_params_common_or_rlimits() {
 #[test]
 fn test_spawn_params_common_string_none_roundtrip() {
     let common = SpawnParamsCommon {
+        no_new_privs: None,
         uid: None,
         gid: None,
         process_name: None,

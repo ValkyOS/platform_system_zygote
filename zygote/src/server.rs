@@ -337,9 +337,10 @@ pub struct Server {
 
     registry: FileDescriptorRegistry,
 
-    epoll_handle: EpollHandle,
-    signal_fd: RawFd,
-    server_socket: RawFd,
+    // epoll_handle, server_socket and signal_fd are None only when exec spawning is used
+    epoll_handle: Option<EpollHandle>,
+    signal_fd: Option<RawFd>,
+    server_socket: Option<RawFd>,
     client_sockets: ArrayVec<RawFd, BUFFER_SIZE_CLIENT_SOCKETS>,
 
     server_socket_path: Option<String>,
@@ -361,51 +362,75 @@ impl Server {
 
         let mut registry = FileDescriptorRegistry::new(config.species)?;
 
-        let epoll_handle = EpollHandle::new().map_err(ServerError::Poll)?;
-        // SAFETY: The epoll fd will be closed in two circumstances:
-        //           1. The server is shutting down
-        //           2. The server is reinitializing
-        //
-        //         The first case occurs in the drop implementation, closing
-        //         file descriptor after any possible use.  In the second case
-        //         the handler is immediately overwritten in
-        //         [`Server::re_initialize_as_subspecies`].
-        registry.register(unsafe { epoll_handle.fd() }, file_descriptors::Action::Close)?;
+        let (epoll_handle, server_socket, server_socket_path, signal_fd) = if is_exec_spawning() {
+            let sigset =
+                sys::build_sigset(Self::blocked_signals()).map_err(SignalHandlerError::SigSet)?;
+            sys::sigprocmask(libc::SIG_BLOCK, &sigset).map_err(SignalHandlerError::SetMask)?;
+            (None, None, None, None)
+        } else {
+            let epoll_handle = EpollHandle::new().map_err(ServerError::Poll)?;
+            // SAFETY: The epoll fd will be closed in two circumstances:
+            //           1. The server is shutting down
+            //           2. The server is reinitializing
+            //
+            //         The first case occurs in the drop implementation, closing
+            //         file descriptor after any possible use.  In the second case
+            //         the handler is immediately overwritten in
+            //         [`Server::re_initialize_as_subspecies`].
+            registry.register(
+                // SAFETY: The registry closes this fd only after its last use by the handle,
+                // during shutdown or reinitialization, as described above.
+                unsafe { epoll_handle.fd() },
+                file_descriptors::Action::Close,
+            )?;
 
-        let socket_path_or_fd = config.socket();
-        let (server_socket, server_socket_path) = Self::get_server_socket(socket_path_or_fd)?;
-        registry.register(server_socket, file_descriptors::Action::Close)?;
-        epoll_handle
-            .add(
-                server_socket,
-                libc::EPOLLIN as u32,
-                EpollData::new(server_socket, EpollTag::Server).into(),
-            )
-            .map_err(ServerError::Poll)?;
+            let socket_path_or_fd = config.socket();
+            let (server_socket, server_socket_path) = Self::get_server_socket(socket_path_or_fd)?;
+            registry.register(server_socket, file_descriptors::Action::Close)?;
+            epoll_handle
+                .add(
+                    server_socket,
+                    libc::EPOLLIN as u32,
+                    EpollData::new(server_socket, EpollTag::Server).into(),
+                )
+                .map_err(ServerError::Poll)?;
 
-        let sigset =
-            sys::build_sigset(Self::blocked_signals()).map_err(SignalHandlerError::SigSet)?;
-        // These masks are unblocked in Server::drop.
-        sys::sigprocmask(libc::SIG_BLOCK, &sigset).map_err(SignalHandlerError::SetMask)?;
-        let signal_fd =
-            sys::signalfd(-1, &sigset, libc::SFD_NONBLOCK).map_err(SignalHandlerError::SignalFd)?;
-        // The signal fd is reused after forking the subspecies process.
-        // Per `man signalfd`:
-        //     "After a fork(2), the child inherits a copy of the signalfd file
-        //     descriptor.  A read(2) from the file descriptor in the child will
-        //     return information about signals queued to the child."
-        registry.register(signal_fd, file_descriptors::Action::CloseUnlessSpawnSubspecies)?;
-        epoll_handle
-            .add(
+            let sigset =
+                sys::build_sigset(Self::blocked_signals()).map_err(SignalHandlerError::SigSet)?;
+            // These masks are unblocked in Server::drop.
+            sys::sigprocmask(libc::SIG_BLOCK, &sigset).map_err(SignalHandlerError::SetMask)?;
+            let signal_fd = sys::signalfd(-1, &sigset, libc::SFD_NONBLOCK)
+                .map_err(SignalHandlerError::SignalFd)?;
+            // The signal fd is reused after forking the subspecies process.
+            // Per `man signalfd`:
+            //     "After a fork(2), the child inherits a copy of the signalfd file
+            //     descriptor.  A read(2) from the file descriptor in the child will
+            //     return information about signals queued to the child."
+            registry.register(
                 signal_fd,
-                libc::EPOLLIN as u32,
-                EpollData::new(signal_fd, EpollTag::Signal).into(),
+                file_descriptors::Action::CloseUnlessSpawnSubspecies,
+            )?;
+            epoll_handle
+                .add(
+                    signal_fd,
+                    libc::EPOLLIN as u32,
+                    EpollData::new(signal_fd, EpollTag::Signal).into(),
+                )
+                .map_err(ServerError::Poll)?;
+
+            (
+                Some(epoll_handle),
+                Some(server_socket),
+                server_socket_path,
+                Some(signal_fd),
             )
-            .map_err(ServerError::Poll)?;
+        };
 
         // Register any unregistered file descriptors such as those used for logging.
         registry.register_new()?;
-        registry.audit().map_err(|error| ServerError::FdRegistryFailure(error.into()))?;
+        registry
+            .audit()
+            .map_err(|error| ServerError::FdRegistryFailure(error.into()))?;
 
         let server = Self {
             name: config.name.clone(),
@@ -456,7 +481,8 @@ impl Server {
         self.registry.reset_for_subspecies()?;
 
         let (child_socket_fd, child_socket_path) = Self::get_server_socket(child_socket_path)?;
-        self.registry.register(child_socket_fd, file_descriptors::Action::Close)?;
+        self.registry
+            .register(child_socket_fd, file_descriptors::Action::Close)?;
 
         // All the RawFds of client sockets are closed in the
         // `reset_for_subspecies()` call above and they are stateless, thus
@@ -464,10 +490,12 @@ impl Server {
         self.client_sockets.clear();
         // The server RawFd is also already closed in
         // `reset_for_subspecies()`, so replace with a new one.
-        self.server_socket = child_socket_fd;
+        self.server_socket = Some(child_socket_fd);
         self.server_socket_path = child_socket_path;
 
-        self.epoll_handle = EpollHandle::new().map_err(ServerError::Poll)?;
+        self.epoll_handle = Some(EpollHandle::new().map_err(ServerError::Poll)?);
+        // epoll_handle, server_socket and signal_fd are None only when exec spawning is used, which
+        // never reaches this code
         self.registry
             // SAFETY: The epoll fd will be closed in two circumstances:
             //           1. The server is shutting down
@@ -479,19 +507,28 @@ impl Server {
             //         [`FileDescriptorRegistry::reset_for_subspecies`] in this
             //         function.  We have just overwritten the previous handler
             //         with this new one.
-            .register(unsafe { self.epoll_handle.fd() }, file_descriptors::Action::Close)?;
+            .register(
+                // SAFETY: This is the newly installed handle. The registry closes its fd
+                // only after its last use, during shutdown or reinitialization.
+                unsafe { self.epoll_handle.as_ref().unwrap().fd() },
+                file_descriptors::Action::Close,
+            )?;
         self.epoll_handle
+            .as_ref()
+            .unwrap()
             .add(
-                self.server_socket,
+                self.server_socket.unwrap(),
                 libc::EPOLLIN as u32,
-                EpollData::new(self.server_socket, EpollTag::Server).into(),
+                EpollData::new(self.server_socket.unwrap(), EpollTag::Server).into(),
             )
             .map_err(ServerError::Poll)?;
         self.epoll_handle
+            .as_ref()
+            .unwrap()
             .add(
-                self.signal_fd,
+                self.signal_fd.unwrap(),
                 libc::EPOLLIN as u32,
-                EpollData::new(self.signal_fd, EpollTag::Signal).into(),
+                EpollData::new(self.signal_fd.unwrap(), EpollTag::Signal).into(),
             )
             .map_err(ServerError::Poll)?;
 
@@ -567,10 +604,12 @@ impl Server {
     ) -> ServerControlResult<impl FnOnce() -> Infallible + use<>, ServerError> {
         for event in events {
             let checked_event =
-                event.check().map_err(|epoll_err| match EpollData::try_from(epoll_err.data()) {
-                    Ok(epoll_data) => ServerError::Epoll(epoll_data.into(), epoll_err.flags()),
-                    Err(err) => err,
-                })?;
+                event
+                    .check()
+                    .map_err(|epoll_err| match EpollData::try_from(epoll_err.data()) {
+                        Ok(epoll_data) => ServerError::Epoll(epoll_data.into(), epoll_err.flags()),
+                        Err(err) => err,
+                    })?;
 
             let event_data: EpollData = checked_event.data().try_into()?;
 
@@ -611,7 +650,8 @@ impl Server {
                         event_data.fd
                     );
 
-                    self.remove_client_socket(event_data.fd).map_err(ServerError::ClientFailure)?;
+                    self.remove_client_socket(event_data.fd)
+                        .map_err(ServerError::ClientFailure)?;
                 }
                 Some(Err(ServerError::ServerSocketFailure(
                     err @ ServerSocketError::TooManyClients(_),
@@ -686,7 +726,10 @@ impl Server {
             self.registry
                 .register(new_client_fd, file_descriptors::Action::Close)
                 .map_err(ServerSocketError::ClientRegistration)?;
+            // epoll_handle is None only when exec spawning is used, which never reaches this code
             self.epoll_handle
+                .as_ref()
+                .unwrap()
                 .add(
                     new_client_fd,
                     libc::EPOLLIN as u32,
@@ -803,7 +846,7 @@ impl Server {
 
                         Continue
                     }
-                    Message::Spawn { .. } => self.handle_message_spawn(fd, message_buffer),
+                    Message::Spawn { .. } => self.handle_message_spawn(Some(fd), message_buffer),
                     Message::SpawnSubspecies { socket_path, .. } => self
                         .handle_message_spawn_subspecies(
                             fd,
@@ -824,7 +867,10 @@ impl Server {
             }
             Err(err) => {
                 if let Ok(socket_creds) = sys::get_socket_creds(fd) {
-                    warn!("Invalid message received from client PID {}: {err}", socket_creds.pid);
+                    warn!(
+                        "Invalid message received from client PID {}: {err}",
+                        socket_creds.pid
+                    );
                 } else {
                     warn!("Invalid message received from client: {err}");
                 }
@@ -868,7 +914,7 @@ impl Server {
     #[tracing::instrument(level = "trace", skip_all)]
     fn handle_spawn<Thunk: FnOnce() -> Infallible>(
         &mut self,
-        fd: RawFd,
+        fd: Option<RawFd>,
         message_buffer: MessageBuffer,
         child_continuation: impl FnOnce(
             &mut Self,
@@ -887,8 +933,9 @@ impl Server {
 
         // TODO: Implement logic to lock some or all of the common spawn
         //       parameters, preventing them from being set by a spawn message.
-        let Some(spawn_params) =
-            message.get_spawn_params().map(|params| params.or(&self.spawn_params))
+        let Some(spawn_params) = message
+            .get_spawn_params()
+            .map(|params| params.or(&self.spawn_params))
         else {
             return Break(Err(ClientError::MissingSpawnParams));
         };
@@ -907,7 +954,14 @@ impl Server {
         //         signal handlers.  Errors are logged below.
         //
         // TODO: Revert to using `clone3` after b/439747272 is resolved
-        match unsafe { sys::fork() } {
+        let fork_result = if is_exec_spawning() {
+            Ok(0)
+        } else {
+            // Retain this tree's fork implementation and its existing clone3 workaround.
+            // SAFETY: The server handles spawn requests in a single-threaded process.
+            unsafe { sys::fork() }
+        };
+        match fork_result {
             Ok(0) => {
                 // Child process
 
@@ -924,11 +978,12 @@ impl Server {
                 // Server process
                 info!("Spawned process {new_pid}");
                 let response = Message::SpawnResponse { pid: new_pid };
-                match sys::sendmsg(fd, response.to_parcel().finished_data()) {
+                // fd is None only when exec spawning is used, which never reaches this code
+                match sys::sendmsg(fd.unwrap(), response.to_parcel().finished_data()) {
                     Ok(_) => Continue,
                     Err(error) => {
                         error!("Failed to send Spawn response: {error}");
-                        Break(Err(ClientError::SpawnResponse(fd, error)))
+                        Break(Err(ClientError::SpawnResponse(fd.unwrap(), error)))
                     }
                 }
             }
@@ -965,7 +1020,10 @@ impl Server {
                     error!("Unexpected error code returned by call to `clone3()`: {errno}");
                 }
 
-                Break(Err(ClientError::ProcessCreationFailure(fd, errno.into())))
+                Break(Err(ClientError::ProcessCreationFailure(
+                    fd.unwrap(),
+                    errno.into(),
+                )))
             }
             Err(_) => {
                 unreachable!("The fork and clone3 calls can only return sys::Error::Libc variants")
@@ -973,11 +1031,23 @@ impl Server {
         }
     }
 
+    /// Consumes the server so descriptor cleanup and signal unblocking happen before app code.
+    pub fn handle_message_exec_spawn(
+        mut self,
+        message_buffer: MessageBuffer,
+    ) -> Result<impl FnOnce() -> Infallible + use<>, ClientError> {
+        match self.handle_message_spawn(None, message_buffer) {
+            Break(Ok(ServerControl::Trampoline(thunk))) => Ok(thunk),
+            Break(Err(error)) => Err(error),
+            _ => panic!("Unexpected exec spawning result"),
+        }
+    }
+
     #[allow(unreachable_code)]
     #[tracing::instrument(level = "trace", skip_all)]
     fn handle_message_spawn(
         &mut self,
-        fd: RawFd,
+        fd: Option<RawFd>,
         message_buffer: MessageBuffer,
     ) -> LoopControl<ServerControlResult<impl FnOnce() -> Infallible + use<>, ClientError>> {
         // Creating local copies avoids capturing additional references.
@@ -1038,11 +1108,12 @@ impl Server {
         // Creating local copies avoids capturing additional references.
         let species: SpeciesRef = self.species;
 
-        self.handle_spawn(fd, message_buffer, move |server, spawn_params| {
+        self.handle_spawn(Some(fd), message_buffer, move |server, spawn_params| {
             let message =
                 Message::try_from_parcel(&message_buffer).expect("Verified message is now invalid");
-            let spawn_payload =
-                message.get_spawn_payload().ok_or(ClientError::MissingSpawnPayload)?;
+            let spawn_payload = message
+                .get_spawn_payload()
+                .ok_or(ClientError::MissingSpawnPayload)?;
             child_process::re_initialize(species, re_init_data, &spawn_params, spawn_payload);
 
             species.speciate(spawn_payload);
@@ -1123,7 +1194,11 @@ impl Server {
                     let _ = library.into_raw();
                 }
                 Err(err) => {
-                    error!("Preload library FAILURE: {:?} : {}", library_path.as_ref(), err);
+                    error!(
+                        "Preload library FAILURE: {:?} : {}",
+                        library_path.as_ref(),
+                        err
+                    );
                 }
             };
         }
@@ -1135,7 +1210,11 @@ impl Server {
 
     fn remove_client_socket(&mut self, fd: RawFd) -> ClientResult<()> {
         self.registry.remove(fd)?;
-        self.epoll_handle.remove(fd).map_err(ClientError::Poll)?;
+        self.epoll_handle
+            .as_ref()
+            .unwrap()
+            .remove(fd)
+            .map_err(ClientError::Poll)?;
         self.client_sockets.remove(
             self.client_sockets
                 .iter()
@@ -1143,7 +1222,9 @@ impl Server {
                 .ok_or_else(|| ClientError::InvalidClientSocketFd(fd))?,
         );
 
-        sys::close(fd).map(|_| ()).map_err(|err| ClientError::Close(fd, err))
+        sys::close(fd)
+            .map(|_| ())
+            .map_err(|err| ClientError::Close(fd, err))
     }
 
     /// Execute the main server loop until the server receives a SIGTERM or
@@ -1160,7 +1241,8 @@ impl Server {
 
         loop {
             let num_ready =
-                self.epoll_handle.wait(&mut event_buf, -1).map_err(ServerError::Poll)?;
+                // epoll_handle is None only when exec spawning is used, which never reaches this code
+                self.epoll_handle.as_ref().unwrap().wait(&mut event_buf, -1).map_err(ServerError::Poll)?;
 
             // TODO: Dump the file descriptor table before returning an Err.
             match self.check_epoll_events(&event_buf[..num_ready])? {
@@ -1178,12 +1260,18 @@ impl Server {
 
 impl Drop for Server {
     fn drop(&mut self) {
-        if self.pid == sys::getpid() {
+        // An exec-spawned application does not fork after constructing the
+        // Server, so its PID still matches self.pid. Exclude it here so that it
+        // takes the application cleanup path below, like a forked child.
+        if self.pid == sys::getpid() && !is_exec_spawning() {
             self.species.on_server_destroy();
 
             // Clean up the server code in the server process
             if let Err(error) = self.registry.override_and_close() {
-                error!("Failed to close file descriptors during server shutdown: {}", error);
+                error!(
+                    "Failed to close file descriptors during server shutdown: {}",
+                    error
+                );
             }
 
             if let Some(path) = &self.server_socket_path
@@ -1205,4 +1293,16 @@ impl Drop for Server {
             sys::sigprocmask(libc::SIG_UNBLOCK, &sigset).expect("Failed to unset signal mask");
         }
     }
+}
+
+static IS_EXEC_SPAWNING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Whether the process is executing a fresh application rather than serving fork requests.
+pub fn is_exec_spawning() -> bool {
+    IS_EXEC_SPAWNING.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Called before any species initialization for an exec-spawned process.
+pub fn set_exec_spawning() {
+    IS_EXEC_SPAWNING.store(true, std::sync::atomic::Ordering::Relaxed);
 }

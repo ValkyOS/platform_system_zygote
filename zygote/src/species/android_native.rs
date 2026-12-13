@@ -40,7 +40,13 @@ const AID_APP_START: i32 = 10000;
 
 static ALLOWED_SOCKET_PATHS: &[AllowListEntry<str>] = &[
     // logger FDs will be closed in `sync_fd_state`
-    AllowListEntry::new("/dev/socket/logdw", FDAction::Ignore, "Logging", "hattorij", "2025-11-12"),
+    AllowListEntry::new(
+        "/dev/socket/logdw",
+        FDAction::Ignore,
+        "Logging",
+        "hattorij",
+        "2025-11-12",
+    ),
     AllowListEntry::new(
         UNSOLICITED_ZYGOTE_SOCKET_PATH,
         FDAction::Close,
@@ -59,7 +65,13 @@ static ALLOWED_SOCKET_PATHS: &[AllowListEntry<str>] = &[
 
 static ALLOWED_FILE_PATHS: &[AllowListEntry<CStr>] = &[
     // logger FDs will be closed in `sync_fd_state`
-    AllowListEntry::new(c"/dev/pmsg0", FDAction::Ignore, "Logging", "hattorij", "2025-11-12"),
+    AllowListEntry::new(
+        c"/dev/pmsg0",
+        FDAction::Ignore,
+        "Logging",
+        "hattorij",
+        "2025-11-12",
+    ),
     AllowListEntry::new(
         c"/sys/kernel/debug/tracing/trace_marker",
         FDAction::Ignore,
@@ -184,7 +196,11 @@ impl Species for App {
 
     fn gestate(&self, _spawn_params: &SpawnParamsCommon, spawn_payload: &SpawnPayload) -> ! {
         if let SpawnPayload::AndroidNative {
-            start_seq, target_sdk_version, runtime_flags, ..
+            preloading_cmd,
+            start_seq,
+            target_sdk_version,
+            runtime_flags,
+            ..
         } = spawn_payload
         {
             let scope_init =
@@ -192,9 +208,32 @@ impl Species for App {
             app_process_init(*target_sdk_version, *runtime_flags);
             let _scope_init = scope_init.exit();
 
+            if crate::server::is_exec_spawning()
+                && let Some(cmd_bytes) = preloading_cmd
+            {
+                let cmd =
+                    zygote_messages::parse_spawn_subspecies_android_native(cmd_bytes).unwrap();
+                // SAFETY: same caller-provided preload data and single-threaded state as speciate().
+                unsafe {
+                    preload_lib(
+                        cmd.library_path(),
+                        cmd.library_dirs(),
+                        cmd.permitted_library_paths(),
+                        cmd.target_sdk_version(),
+                        cmd.shared(),
+                        cmd.zip_path(),
+                        cmd.native_shared_lib_path(),
+                        cmd.preload_func(),
+                    );
+                }
+            }
             run_native_activity_thread(*start_seq);
         } else {
-            panic!("Invalid spawn payload for species {}: {:?}", self.name(), spawn_payload);
+            panic!(
+                "Invalid spawn payload for species {}: {:?}",
+                self.name(),
+                spawn_payload
+            );
         }
     }
 
@@ -214,7 +253,11 @@ impl Species for App {
             uid_gid_max,
         } = payload
         else {
-            panic!("Invalid spawn payload for species {}: {:?}", self.name(), payload);
+            panic!(
+                "Invalid spawn payload for species {}: {:?}",
+                self.name(),
+                payload
+            );
         };
         // We install this seccomp filter here and not in `set_seccomp_filters()` since a
         // `setresuid(2)` call follows the `set_seccomp_filters()` call, and the specified UID is
@@ -239,11 +282,17 @@ impl Species for App {
     }
 
     fn get_peer_socket_action(&self, path: &str) -> Option<FDAction> {
-        ALLOWED_SOCKET_PATHS.iter().find(|entry| entry.data == path).map(|entry| entry.action)
+        ALLOWED_SOCKET_PATHS
+            .iter()
+            .find(|entry| entry.data == path)
+            .map(|entry| entry.action)
     }
 
     fn get_file_action(&self, path: &CStr) -> Option<FDAction> {
-        ALLOWED_FILE_PATHS.iter().find(|entry| entry.data == path).map(|entry| entry.action)
+        ALLOWED_FILE_PATHS
+            .iter()
+            .find(|entry| entry.data == path)
+            .map(|entry| entry.action)
     }
 
     fn re_initialize_epilogue(
@@ -252,22 +301,35 @@ impl Species for App {
         _re_init_data: &super::ReInitWrapper,
     ) {
         let uid = spawn_params.uid.expect("No UID specified");
-        let se_info = spawn_params.se_info.as_ref().expect("No SE Linux info specified");
+        let se_info = spawn_params
+            .se_info
+            .as_ref()
+            .expect("No SE Linux info specified");
 
         let mut se_info_buffer = sys::BUFFER_INIT_CSTRING;
         se_info_buffer[0..se_info.len()].copy_from_slice(se_info.as_bytes());
 
-        let process_name = spawn_params.process_name.as_ref().expect("No process name specified");
+        let process_name = spawn_params
+            .process_name
+            .as_ref()
+            .expect("No process name specified");
         let mut process_name_buffer = sys::BUFFER_INIT_CSTRING;
         process_name_buffer[0..process_name.len()].copy_from_slice(process_name.as_bytes());
 
         sys::android::set_selinux_context(
             uid as libc::uid_t,
             false,
-            se_info_buffer.as_cstr().expect("se_info_buffer should be null-terminated"),
-            process_name_buffer.as_cstr().expect("process_name_buffer should be null-terminated"),
+            se_info_buffer
+                .as_cstr()
+                .expect("se_info_buffer should be null-terminated"),
+            process_name_buffer
+                .as_cstr()
+                .expect("process_name_buffer should be null-terminated"),
         )
         .expect("Unable to transition SE Linux contexts");
+        if spawn_params.no_new_privs == Some(true) {
+            sys::prctl_set_no_new_privs().expect("Failed to set NO_NEW_PRIVS");
+        }
     }
 
     fn re_initialize_prologue(
@@ -299,7 +361,11 @@ impl Species for App {
         // Create a cgroup for the process
         if sys::getuid() == 0 {
             cgroup::create(
-                spawn_params.uid.expect("No UID specified").try_into().expect("Invalid UID"),
+                spawn_params
+                    .uid
+                    .expect("No UID specified")
+                    .try_into()
+                    .expect("Invalid UID"),
                 sys::getpid(),
             )
             .expect("Unable to create cgroup for process");
@@ -382,7 +448,10 @@ impl Species for App {
                 },
                 payload: UnsolicitedZygoteMessagePayload { pid, uid, status },
             };
-            log::debug!("about to send sigchld status to the unsolicited socket {:?}", data);
+            log::debug!(
+                "about to send sigchld status to the unsolicited socket {:?}",
+                data
+            );
             if let Err(e) = sock.send(data.as_bytes()) {
                 log::error!("Failed to send sigchld status to the unsolicited socket: {e}");
             }

@@ -92,6 +92,7 @@ impl Launch {
 
     fn to_spawn_params(&self) -> SpawnParamsCommon {
         SpawnParamsCommon {
+            no_new_privs: None,
             uid: self.uid,
             gid: self.gid,
             process_name: self.process_name.clone(),
